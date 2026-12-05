@@ -1,0 +1,69 @@
+"""Conformalized quantile regression (Romano et al. 2019), Mondrian by liquidity bucket,
+plus adaptive conformal inference (Gibbs & Candes 2021) for drift. Written by hand on purpose.
+
+Guarantee: if calibration and test bonds of a bucket are exchangeable, the interval covers the
+true spread with probability >= 1 - alpha in that bucket, whatever the model's quality.
+"""
+import numpy as np
+
+
+def nonconformity(q_lo, q_hi, y):
+    """How far y falls outside [q_lo, q_hi]; negative when it is inside."""
+    return np.maximum(q_lo - y, y - q_hi)
+
+
+def fit_calibrator(buckets, q_lo, q_hi, y) -> dict[str, np.ndarray]:
+    """Sorted nonconformity scores of the calibration set, one array per liquidity bucket."""
+    scores = nonconformity(q_lo, q_hi, y)
+    return {b: np.sort(scores[buckets == b]) for b in np.unique(buckets)}
+
+
+def conformal_quantile(sorted_scores: np.ndarray, alpha: float) -> float:
+    """The k-th smallest score with k = ceil((n + 1)(1 - alpha)).
+
+    The +1 counts the test point itself; that is what makes coverage hold in finite samples.
+    The 1e-9 stops float error turning an exact integer like 19.000000000000004 into 20.
+    k > n means the exact answer is +inf; we cap at the largest score to keep outputs finite.
+    Only adaptive updating can push alpha that low (alpha < 1/(n+1)); fixed 0.10 / 0.05 never do.
+    """
+    n = len(sorted_scores)
+    k = int(np.ceil((n + 1) * (1.0 - alpha) - 1e-9))
+    return float(sorted_scores[min(max(k, 1), n) - 1])
+
+
+def bucket_margin(calibrator, buckets, alpha):
+    """Per-bond conformal margin Q, looked up by the bond's liquidity bucket."""
+    margin = {b: conformal_quantile(s, alpha) for b, s in calibrator.items()}
+    missing = set(np.unique(buckets)) - set(margin)
+    if missing:
+        raise ValueError(f"no calibration data for liquidity buckets {sorted(missing)}")
+    return np.array([margin[b] for b in buckets])
+
+
+def interval(q, margin):
+    """[q_lo - Q, q_hi + Q], widened if needed to contain the point q_mid.
+
+    Q can be negative when the base quantiles over-cover; widening to the point only
+    enlarges the interval, so it cannot reduce coverage.
+    """
+    lo, mid, hi = q[:, 0] - margin, q[:, 1], q[:, 2] + margin
+    return np.minimum(lo, mid), np.maximum(hi, mid)
+
+
+def adaptive_stream(q, buckets, y, calibrator, alpha, gamma=0.02):
+    """Score bonds one at a time; after each, learn whether it was covered and move that bucket's
+    working alpha: alpha_t+1 = alpha_t + gamma * (alpha - miss_t). Misses lower alpha_t (wider
+    intervals), hits raise it. Long-run miss rate -> alpha even under arbitrary drift, with
+    |miss rate - alpha| <= (max(alpha_1, 1 - alpha_1) + gamma) / (gamma * T) per bucket.
+
+    Returns per-bond covered flags and interval widths, in stream order.
+    """
+    alpha_t = dict.fromkeys(calibrator, alpha)
+    covered, width = np.empty(len(y), dtype=bool), np.empty(len(y))
+    for i, b in enumerate(buckets):
+        margin = conformal_quantile(calibrator[b], alpha_t[b])
+        lo, hi = interval(q[i:i + 1], np.array([margin]))
+        covered[i] = lo[0] <= y[i] <= hi[0]
+        width[i] = hi[0] - lo[0]
+        alpha_t[b] += gamma * (alpha - (not covered[i]))
+    return covered, width

@@ -1,0 +1,109 @@
+"""Conformal layer: exact finite-sample rank, interval invariants, held-out coverage, drift."""
+import math
+from fractions import Fraction
+
+import numpy as np
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from valuation.conformal import (adaptive_stream, bucket_margin, conformal_quantile, fit_calibrator,
+                                 interval)
+from valuation.engine import ALPHAS, labelled_frame, prepare, score
+from valuation.generator import generate_market
+from valuation.matrix import LIQUIDITY_BUCKETS
+from valuation.model import predict_quantiles
+
+
+@given(st.integers(1, 5000), st.sampled_from(["0.01", "0.05", "0.1", "0.2", "0.25", "0.5"]))
+def test_conformal_rank_is_exact_ceil_n_plus_1(n, alpha_text):
+    scores = np.arange(n, dtype=float)  # the k-th smallest score is k - 1
+    alpha = Fraction(alpha_text)
+    k = math.ceil((n + 1) * (1 - alpha))  # exact rational arithmetic, no float error
+    expected = min(k, n) - 1
+    assert conformal_quantile(scores, float(alpha)) == expected
+
+
+@settings(max_examples=300)
+@given(st.lists(st.tuples(st.floats(-500, 500), st.floats(-500, 500), st.floats(-500, 500)),
+                min_size=1, max_size=40),
+       st.lists(st.floats(-300, 300), min_size=30, max_size=200))
+def test_intervals_ordered_and_nested(raw_q, cal_scores):
+    q = np.sort(np.array(raw_q), axis=1)
+    cal = {"liquid": np.sort(np.array(cal_scores))}
+    buckets = np.array(["liquid"] * len(q))
+    lo90, hi90 = interval(q, bucket_margin(cal, buckets, 0.10))
+    lo95, hi95 = interval(q, bucket_margin(cal, buckets, 0.05))
+    assert (lo90 <= q[:, 1]).all() and (q[:, 1] <= hi90).all()
+    assert (lo95 <= lo90).all() and (hi90 <= hi95).all()
+
+
+@pytest.mark.parametrize("alpha", [0.10, 0.05])
+def test_held_out_coverage_per_liquidity_bucket(engine, held_out, alpha):
+    q = predict_quantiles(engine.models, held_out)
+    y = (held_out["true_spread_bp"] - held_out["matrix_spread"]).to_numpy()
+    buckets = held_out["liquidity_bucket"].to_numpy()
+    lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, alpha))
+    covered = (lo <= y) & (y <= hi)
+    for b in LIQUIDITY_BUCKETS:
+        n_cal, n_test = len(engine.calibrator[b]), int((buckets == b).sum())
+        # Coverage given a calibration set is Beta-distributed with variance ~ a(1-a)/n_cal; the
+        # test-set mean adds binomial variance a(1-a)/n_test. Allow three standard deviations.
+        tol = 3 * math.sqrt(alpha * (1 - alpha) * (1 / n_cal + 1 / n_test))
+        cov = covered[buckets == b].mean()
+        assert cov >= 1 - alpha - tol, f"{b}: coverage {cov:.3f} < {1 - alpha - tol:.3f}"
+        # ...and not trivially wide: split conformal also caps coverage at 1 - a + 1/(n_cal + 1).
+        assert cov <= 1 - alpha + 1 / (n_cal + 1) + tol, f"{b}: coverage {cov:.3f} too high"
+
+
+def test_gbm_beats_matrix_on_unseen_seeds(engine, held_out):
+    q = predict_quantiles(engine.models, held_out)
+    y = (held_out["true_spread_bp"] - held_out["matrix_spread"]).to_numpy()
+    assert np.abs(y - q[:, 1]).mean() < 0.8 * np.abs(y).mean()
+
+
+def test_scored_output_invariants(engine):
+    out = score(engine, prepare(generate_market(8)))
+    numeric = out.select_dtypes("number")
+    assert np.isfinite(numeric.to_numpy()).all()
+    for name in ALPHAS:
+        assert (out[f"spread_lo{name}"] <= out["spread_bp"]).all()
+        assert (out["spread_bp"] <= out[f"spread_hi{name}"]).all()
+        assert (out[f"price_lo{name}"] <= out["clean_price"]).all()
+        assert (out["clean_price"] <= out[f"price_hi{name}"]).all()
+    assert (out["spread_lo95"] <= out["spread_lo90"]).all() and (out["spread_hi90"] <= out["spread_hi95"]).all()
+    assert (out["price_lo95"] <= out["price_lo90"]).all() and (out["price_hi90"] <= out["price_hi95"]).all()
+    assert out["data_sufficiency"].between(0, 10).all()
+
+
+def test_defaulted_bond_priced_at_recovery(engine):
+    m = generate_market(9, n_bonds=1000)
+    m.terms.loc[0, ["defaulted", "recovery"]] = [True, 0.35]
+    out = score(engine, prepare(m)).iloc[0]
+    assert out["clean_price"] == out["dirty_price"] == 35.0
+    assert out["accrued"] == 0.0
+    assert out["price_lo95"] == out["price_hi95"] == 35.0
+    assert out["review_flag"]
+
+
+def test_regime_shock_adaptive_updating_restores_coverage(engine):
+    alpha = 0.10
+    shocked = labelled_frame([generate_market(s, shock=True) for s in (7, 8, 9)])
+    q = predict_quantiles(engine.models, shocked)
+    y = (shocked["true_spread_bp"] - shocked["matrix_spread"]).to_numpy()
+    buckets = shocked["liquidity_bucket"].to_numpy()
+    order = np.random.default_rng(0).permutation(len(y))  # arrival order of the stream
+
+    lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, alpha))
+    static = ((lo <= y) & (y <= hi)).mean()
+    covered, width = adaptive_stream(q[order], buckets[order], y[order], engine.calibrator, alpha)
+    assert static < 1 - alpha - 0.05  # the shock really breaks exchangeability
+    assert covered.mean() > static + 0.05
+    assert covered.mean() >= 1 - alpha - 0.03
+    assert np.isfinite(width).all()
+
+
+def test_calibrator_rejects_unseen_bucket():
+    cal = fit_calibrator(np.array(["liquid"] * 50), np.zeros(50), np.ones(50), np.linspace(-1, 2, 50))
+    with pytest.raises(ValueError, match="illiquid"):
+        bucket_margin(cal, np.array(["illiquid"]), 0.1)

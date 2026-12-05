@@ -1,0 +1,26 @@
+[project]
+name = "yubi-valuation"
+version = "1.0.0"
+description = "Illiquid bond valuation with conformally calibrated intervals"
+requires-python = "==3.11.*"
+dependencies = [
+    "numpy==2.2.6",
+    "pandas==2.3.3",
+    "lightgbm==4.6.0",
+    "psutil==7.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest==8.4.2",
+    "hypothesis==6.140.3",
+    "QuantLib==1.39",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+filterwarnings = ["ignore:builtin type .* has no __module__ attribute:DeprecationWarning"]
