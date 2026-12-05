@@ -3,7 +3,7 @@
 **Candidate Name:** Devraj Bijpuria
 **Institution & Roll Identifier:** VIT Bhopal University | 23BCE11169
 **GitHub Repository Link:** https://github.com/DevrajBijpuria/yubi_Illiquid-Asset-Valuation-Uncertainty-Calibration
-**Target Commit Hash:** `<TODO>`
+**Target Commit Hash:** `5dc01b1d9ea07e528dd6157b5c0108f8b0dbe304`
 
 ## 1. Problem Definition
 Most bonds trade rarely, so no recent price exists to mark them. Vendor quality scores measure *how much input data* a price used, not *how wrong it may be*. Task: from sparse, noisy, stale trades, produce a fair value per bond **plus an interval whose stated coverage holds empirically**, including for the least liquid bonds.
