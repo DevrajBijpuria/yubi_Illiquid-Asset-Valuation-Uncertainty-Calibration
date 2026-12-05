@@ -1,4 +1,11 @@
 import pytest
+from hypothesis import settings
+
+# Frozen-commit reproducibility: every run of `make test` draws the same examples, so the result
+# never depends on luck. Wide random search is done separately (and found the stub bug); its
+# counterexamples are pinned with @example.
+settings.register_profile("frozen", derandomize=True, deadline=None)
+settings.load_profile("frozen")
 
 from valuation.engine import fit_engine, labelled_frame
 from valuation.generator import generate_market

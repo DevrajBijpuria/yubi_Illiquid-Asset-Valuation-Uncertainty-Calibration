@@ -61,6 +61,11 @@ def build_cashflows(terms, settle: np.datetime64) -> CashFlows:
     dates = add_months(maturity[:, None], -np.arange(J + 1)[None, :] * tenor[:, None])
     period_end, ref_start = dates[:, :-1], dates[:, 1:]
     accrual_start = np.maximum(ref_start, issue[:, None])  # short first stub starts at issue
+    # ACT/ACT (ICMA) reference period of the short first stub: one tenor back from the stub's end,
+    # as QuantLib does. Stepping back from maturity instead differs after month-end clamping
+    # (maturity 29 Aug: stub ends 28 Feb, reference starts 28 Aug, not 29 Aug).
+    stub = ref_start < issue[:, None]
+    ref_start = np.where(stub, add_months(period_end, -tenor[:, None]), ref_start)
     mask = (period_end > settle) & (~is_zero[:, None] | (j == 0))  # zero coupon: principal only
 
     shape = period_end.shape

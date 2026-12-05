@@ -4,7 +4,7 @@ import datetime as dt
 import numpy as np
 import pandas as pd
 import QuantLib as ql
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from valuation.daycount import act_365f, thirty_360
@@ -64,15 +64,23 @@ bond_cases = st.tuples(
     st.sampled_from([1, 2, 4, 12]),
     st.sampled_from(["30/360", "ACT/365F", "ACT/ACT"]),
     st.floats(min_value=0.0, max_value=1.0),                                     # settle position
+    st.booleans(),  # settle inside the first ~6 months, where the short first stub lives
 )
+
+
+def case_dates(case):
+    issue, life, coupon, freq, day_count, pos, early = case
+    span = min(life - 2, 180) if early else life - 2
+    return (issue, issue + dt.timedelta(days=life), issue + dt.timedelta(days=1 + int(pos * span)),
+            coupon, freq, day_count)
 
 
 @settings(max_examples=300, deadline=None)
 @given(bond_cases)
+# Found by hypothesis in the Linux image: ACT/ACT stub whose reference period crosses a month-end clamp.
+@example(case=(dt.date(2012, 11, 1), 10893, 0.125, 2, "ACT/ACT", 0.0, False))
 def test_accrued_and_cashflows_match_quantlib(case):
-    issue, life, coupon, freq, day_count, pos = case
-    maturity = issue + dt.timedelta(days=life)
-    settle = issue + dt.timedelta(days=1 + int(pos * (life - 2)))
+    issue, maturity, settle, coupon, freq, day_count = case_dates(case)
     cf = build_cashflows(one_bond(issue, maturity, coupon, freq, day_count), np.datetime64(settle, "D"))
     bond = ql_bond(issue, maturity, coupon, freq, day_count)
 
@@ -90,9 +98,7 @@ def test_accrued_and_cashflows_match_quantlib(case):
 @settings(max_examples=100, deadline=None)
 @given(bond_cases, st.floats(min_value=-0.02, max_value=0.15))
 def test_dirty_price_matches_quantlib_flat_continuous(case, y):
-    issue, life, coupon, freq, day_count, pos = case
-    maturity = issue + dt.timedelta(days=life)
-    settle = issue + dt.timedelta(days=1 + int(pos * (life - 2)))
+    issue, maturity, settle, coupon, freq, day_count = case_dates(case)
     cf = build_cashflows(one_bond(issue, maturity, coupon, freq, day_count), np.datetime64(settle, "D"))
     ours = dirty_price(cf, (y, 0.0, 0.0, 1.0), np.array([0.0]))[0]
     rate = ql.InterestRate(y, ql.Actual365Fixed(), ql.Continuous, ql.Annual)
@@ -105,9 +111,7 @@ def test_dirty_price_matches_quantlib_flat_continuous(case, y):
 @given(bond_cases, st.floats(-0.02, 0.08), st.floats(-0.03, 0.03), st.floats(-0.05, 0.10),
        st.floats(0.0001, 0.05))
 def test_price_strictly_decreasing_in_spread(case, b0, b1, s, ds):
-    issue, life, coupon, freq, day_count, pos = case
-    maturity = issue + dt.timedelta(days=life)
-    settle = issue + dt.timedelta(days=1 + int(pos * (life - 2)))
+    issue, maturity, settle, coupon, freq, day_count = case_dates(case)
     cf = build_cashflows(one_bond(issue, maturity, coupon, freq, day_count), np.datetime64(settle, "D"))
     curve = (b0, b1, 0.0, 1.5)
     p_lo, p_hi = dirty_price(cf, curve, np.array([s + ds]))[0], dirty_price(cf, curve, np.array([s]))[0]

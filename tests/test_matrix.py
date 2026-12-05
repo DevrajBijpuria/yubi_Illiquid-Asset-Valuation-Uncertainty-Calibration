@@ -3,7 +3,7 @@ import pandas as pd
 
 from valuation.engine import prepare
 from valuation.generator import VALUATION_DATE, generate_market
-from valuation.matrix import matrix_spread
+from valuation.matrix import matrix_spread, roll_forward, sector_index
 
 
 def test_matrix_is_robust_median_of_comparables_excluding_self():
@@ -53,3 +53,48 @@ def test_matrix_spread_tracks_truth():
     assert err.median() < 40.0
     assert np.isfinite(f["matrix_spread"]).all()
     assert err.mean() < 1.5 * naive.mean()
+
+
+def test_index_is_flat_in_a_calm_market():
+    """No invented trend. One market's index wanders by estimation noise (measured sd about 1% of
+    spread for quotes older than 200 days), so the bias check averages ten markets; each single
+    market must still stay within 5%."""
+    medians = []
+    for seed in range(10):
+        m = generate_market(seed)
+        adjusted = roll_forward(m.trades, m.terms, VALUATION_DATE)  # same row order as m.trades
+        shift = adjusted["spread_bp"].to_numpy() - m.trades["spread_bp"].to_numpy()
+        truth = m.trades[["bond_id"]].merge(m.truth, on="bond_id")["true_spread_bp"].to_numpy()
+        age = (VALUATION_DATE - m.trades["trade_date"].to_numpy().astype("datetime64[D]")).astype(int)
+        medians.append([np.median(shift[w] / truth[w]) for w in (age < 30, age > 200)])
+    medians = np.array(medians)
+    assert np.abs(medians).max() < 0.05
+    assert np.abs(medians.mean(axis=0)).max() < 0.01
+
+
+def test_index_lifts_stale_trades_after_a_shock():
+    m = generate_market(3, shock=True)
+    adjusted = roll_forward(m.trades, m.terms, VALUATION_DATE)
+    t = adjusted.merge(m.trades[["bond_id", "trade_date", "size_mm"]].assign(raw=m.trades["spread_bp"]),
+                       on=["bond_id", "trade_date", "size_mm"]).merge(m.truth, on="bond_id")
+    age = (VALUATION_DATE - t["trade_date"].to_numpy().astype("datetime64[D]")).astype(int)
+    stale = age > 30  # quoted before the widening
+    raw_bias = np.median((t["raw"] - t["true_spread_bp"])[stale] / t["true_spread_bp"][stale])
+    adj_bias = np.median((t["spread_bp"] - t["true_spread_bp"])[stale] / t["true_spread_bp"][stale])
+    assert raw_bias < -0.2            # stale quotes sit well below today's level
+    assert abs(adj_bias) < 0.25 * abs(raw_bias)
+
+
+def test_index_recovers_a_known_jump():
+    rng = np.random.default_rng(0)
+    n_bonds, n_days = 400, 120
+    bond = np.repeat(np.arange(n_bonds), 12)
+    day = rng.integers(0, n_days, len(bond))
+    true_index = np.where(np.arange(n_days) < 80, -0.3, 0.0)  # spreads widen by 0.3 x level on day 80
+    rel = rng.uniform(0.8, 1.2, n_bonds)[bond] + true_index[day] + rng.normal(0, 0.03, len(bond))
+    est = sector_index(day, bond, rel, n_days)
+    # The smoothness penalty is a ridge prior: it trades a little jump size for less noise
+    # (measured 0.278 of 0.300 here), so allow 10% shrinkage, but no trend on either side.
+    assert abs(est[:70].mean() - (-0.3)) < 0.03
+    assert np.ptp(est[:70]) < 0.02 and np.ptp(est[90:]) < 0.02
+    assert abs(est[90:].mean()) < 0.02

@@ -67,8 +67,9 @@ def bar_svg(categories, series: dict, ylim, title, ylabel, hline) -> str:
     return "\n".join(parts + ["</svg>"])
 
 
-def evaluation(engine, frame: pd.DataFrame) -> dict:
-    """Coverage numbers against ground truth; only possible on synthetic data."""
+def evaluation(engine, frame: pd.DataFrame, alpha90) -> dict:
+    """Coverage numbers against ground truth; only possible on synthetic data.
+    `alpha90` is the 90% level actually used for the valuations (per bucket after adaptive updating)."""
     f = frame[~frame["defaulted"]]
     q = predict_quantiles(engine.models, f)
     y = (f["true_spread_bp"] - f["matrix_spread"]).to_numpy()
@@ -77,7 +78,7 @@ def evaluation(engine, frame: pd.DataFrame) -> dict:
     for level in NOMINAL:
         lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, 1 - level))
         curve.append(((lo <= y) & (y <= hi)).mean())
-    lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, 0.10))
+    lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, alpha90))
     rows = []
     for b in LIQUIDITY_BUCKETS:
         m = buckets == b
@@ -92,7 +93,7 @@ def evaluation(engine, frame: pd.DataFrame) -> dict:
             "abs_error": np.abs(y - q[:, 1]), "width": hi - lo}
 
 
-def write_report(path, valuations: pd.DataFrame, engine, frame: pd.DataFrame, title: str) -> None:
+def write_report(path, valuations: pd.DataFrame, engine, frame: pd.DataFrame, alphas: dict, title: str) -> None:
     v = valuations[~valuations["defaulted"]]
     width = v["spread_hi90"] - v["spread_lo90"]
     summary = pd.DataFrame({
@@ -104,10 +105,15 @@ def write_report(path, valuations: pd.DataFrame, engine, frame: pd.DataFrame, ti
     parts = [f"<h1>{title}</h1>",
              f"<p>{len(valuations)} bonds valued, {int(valuations['review_flag'].sum())} flagged for review "
              f"({int(valuations['defaulted'].sum())} defaulted, priced at recovery).</p>",
-             "<h2>Intervals by liquidity bucket</h2>", summary.to_html(float_format="%.2f")]
+             "<h2>Intervals by liquidity bucket</h2>", summary.to_html(float_format="%.2f"),
+             "<h2>Drift check</h2><p>Working alpha per bucket after replaying the last 10 days of prints "
+             "(nominal 0.10 and 0.05; lower means intervals were widened because recent prints fell outside "
+             "them more often than in calm markets).</p>",
+             pd.DataFrame(alphas).rename(columns=lambda c: f"alpha for {c}%").reindex(list(LIQUIDITY_BUCKETS))
+             .to_html(float_format="%.3f")]
 
     if "true_spread_bp" in frame and frame["true_spread_bp"].notna().all():
-        ev = evaluation(engine, frame)
+        ev = evaluation(engine, frame, alphas["90"])
         calib = line_svg(NOMINAL, {"conformal intervals": ev["curve"]}, (0.45, 1.0), (0.45, 1.0),
                          "Calibration curve", "nominal coverage", "empirical coverage", diagonal=True)
         bb = ev["by_bucket"]
@@ -128,7 +134,8 @@ def write_report(path, valuations: pd.DataFrame, engine, frame: pd.DataFrame, ti
                               legend_right=True)
 
         parts += ["<h2>Evaluation against ground truth</h2>",
-                  "<p>Available because the market is synthetic. Coverage is of the true fair spread.</p>",
+                  "<p>Available because the market is synthetic. Coverage is of the true fair spread. The table "
+                  "uses the alphas above; the calibration curve uses nominal levels.</p>",
                   bb.to_html(index=False, float_format="%.3f"), calib, bars,
                   "<p>A vendor-style score counts input data; the interval measures likely error. "
                   "Width / 3.29 is the error scale a 90% normal interval implies.</p>", score_plot]

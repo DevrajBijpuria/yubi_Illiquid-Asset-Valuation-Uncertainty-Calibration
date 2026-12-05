@@ -32,8 +32,10 @@ def conformal_quantile(sorted_scores: np.ndarray, alpha: float) -> float:
 
 
 def bucket_margin(calibrator, buckets, alpha):
-    """Per-bond conformal margin Q, looked up by the bond's liquidity bucket."""
-    margin = {b: conformal_quantile(s, alpha) for b, s in calibrator.items()}
+    """Per-bond conformal margin Q, looked up by the bond's liquidity bucket.
+    `alpha` is one level for every bucket, or a {bucket: level} dict from adaptive updating."""
+    levels = alpha if isinstance(alpha, dict) else dict.fromkeys(calibrator, alpha)
+    margin = {b: conformal_quantile(s, levels[b]) for b, s in calibrator.items()}
     missing = set(np.unique(buckets)) - set(margin)
     if missing:
         raise ValueError(f"no calibration data for liquidity buckets {sorted(missing)}")
@@ -50,20 +52,19 @@ def interval(q, margin):
     return np.minimum(lo, mid), np.maximum(hi, mid)
 
 
-def adaptive_stream(q, buckets, y, calibrator, alpha, gamma=0.02):
-    """Score bonds one at a time; after each, learn whether it was covered and move that bucket's
-    working alpha: alpha_t+1 = alpha_t + gamma * (alpha - miss_t). Misses lower alpha_t (wider
-    intervals), hits raise it. Long-run miss rate -> alpha even under arbitrary drift, with
-    |miss rate - alpha| <= (max(alpha_1, 1 - alpha_1) + gamma) / (gamma * T) per bucket.
+def adaptive_alpha(q, buckets, y, calibrator, alpha, target_miss, gamma):
+    """Adaptive conformal inference: walk through feedback points in time order; after each, move
+    that bucket's working alpha by alpha_t+1 = alpha_t + gamma * (target - miss_t). A miss lowers
+    alpha_t (wider intervals), a hit raises it, so the long-run miss rate is pushed to the target
+    even under drift: |miss rate - target| <= (max(alpha_1, 1 - alpha_1) + gamma) / (gamma * T).
 
-    Returns per-bond covered flags and interval widths, in stream order.
+    Feedback here is noisy trade prints, which miss even a calibrated interval more often than
+    alpha, so `target_miss` ({bucket: rate}) is the miss rate the same prints show in calm markets.
+    Returns the final {bucket: alpha_t}, used to value today's bonds.
     """
     alpha_t = dict.fromkeys(calibrator, alpha)
-    covered, width = np.empty(len(y), dtype=bool), np.empty(len(y))
     for i, b in enumerate(buckets):
-        margin = conformal_quantile(calibrator[b], alpha_t[b])
-        lo, hi = interval(q[i:i + 1], np.array([margin]))
-        covered[i] = lo[0] <= y[i] <= hi[0]
-        width[i] = hi[0] - lo[0]
-        alpha_t[b] += gamma * (alpha - (not covered[i]))
-    return covered, width
+        lo, hi = interval(q[i:i + 1], np.array([conformal_quantile(calibrator[b], alpha_t[b])]))
+        missed = not (lo[0] <= y[i] <= hi[0])
+        alpha_t[b] += gamma * (target_miss[b] - missed)
+    return alpha_t

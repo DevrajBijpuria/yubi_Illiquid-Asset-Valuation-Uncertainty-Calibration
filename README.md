@@ -7,14 +7,20 @@ Design and results: [SUBMISSION.md](SUBMISSION.md). Bugs the AI introduced and h
 
 ## Run it
 
-Requires Docker and make. One command:
+Requires Docker and GNU make. One command:
 
 ```sh
 make run
 ```
 
 This builds the image, generates the sample market (seed 7, 5,000 bonds, 250 days of trades) into
-`data/`, then trains, calibrates and values it. Output lands in `out/`:
+`data/`, then trains, calibrates and values it. Output lands in `out/`.
+
+Measured on a Ryzen 7 5800HS laptop with a cold, no-cache build (`BUILD_FLAGS="--no-cache --pull"`,
+base image already present): 126 s and 137 s in two runs, of which about 80 s is downloading about
+67 MB of Python wheels
+and about 15 to 30 s is the pipeline. The build is network-bound; with a warm cache `make run`
+takes about 25 s.
 
 - `out/valuations.csv`: one row per bond with clean price, dirty price, accrued interest, point spread,
   90% and 95% spread and price intervals, a 0 to 10 data-sufficiency score, a review flag and the
@@ -30,6 +36,7 @@ make run SEED=123 SHOCK=1      # spreads widen 20 days before valuation (regime 
 make run DATA=mydata           # your own CSVs in ./mydata (a folder inside this repo, since only
                                # the repo is mounted): terms.csv, trades.csv, curve.csv, truth.csv optional
 make run BUILD_FLAGS=--no-cache   # force a clean image build
+make lock                      # regenerate uv.lock and the hash-pinned requirements*.lock (needs uv)
 make test                      # pytest + hypothesis + QuantLib parity, inside the test image
 make bench                     # benchmark tables for SUBMISSION.md section 6, written to out/bench.md
 ```
@@ -46,9 +53,14 @@ generator ──> terms.csv, trades.csv, curve.csv, truth.csv
 read_market ────┤ validate schema at the boundary
                 ▼
 prepare     fit Nelson–Siegel curve → cash-flow matrix (bonds × periods, masked)
-            → risk-free duration → per-bond trade summary → leave-one-out comparables median
+            → risk-free duration → roll every trade forward to the valuation date with a
+              per-sector repeat-sales spread index → per-bond trade summary
+            → leave-one-out comparables median
                 ▼
 model       LightGBM quantiles 5% / 50% / 95% of (true spread − matrix spread)
+                ▼
+drift check replay the last 10 days of prints (each day valued from earlier trades only);
+            adaptive conformal updating moves α per bucket if prints miss more than in calm markets
                 ▼
 conformal   per-bucket score quantile at ceil((n+1)(1−α))/n → 90% / 95% spread intervals
                 ▼
@@ -58,7 +70,17 @@ outputs     valuations.csv, report.html
 ```
 
 Training markets are seeds 0 to 4, calibration markets seeds 5 and 6, generated fresh on every run
-(about 3 seconds); no model file is stored.
+(about 10 seconds); no model file is stored. Nothing downstream of the generator ever reads a true
+spread except training labels and calibration scores on those seven seeds.
+
+## Reproducibility
+
+- Base image pinned by digest in the `Dockerfile`.
+- Python packages installed with `pip --require-hashes --no-deps` from `requirements.lock`
+  (runtime) and `requirements-dev.lock` (tests), both exported from `uv.lock`;
+  `tests/test_lockfiles.py` fails if they drift apart.
+- Same seed gives a byte-identical `valuations.csv` (tested); hypothesis runs derandomized so
+  `make test` gives the same result on every run.
 
 ## Input format (for your own data)
 
@@ -78,10 +100,10 @@ src/valuation/
   generator.py   seeded synthetic market, CSV read/write, input validation
   daycount.py    30/360 bond basis, ACT/365F, ACT/ACT (ICMA), month arithmetic
   pricing.py     Nelson–Siegel curve and fit, cash-flow matrix, price from spread, duration
-  matrix.py      trade summaries, liquidity and duration buckets, comparables median
+  matrix.py      repeat-sales index and roll-forward, trade summaries, buckets, comparables median
   model.py       LightGBM quantile regression on the matrix residual
   conformal.py   conformalized quantile regression, Mondrian buckets, adaptive updating
-  engine.py      prepare → fit → score
+  engine.py      prepare → fit → drift check → score
   report.py      report.html
   bench.py       benchmarks
 tests/           invariants, QuantLib parity, edge cases, end-to-end determinism

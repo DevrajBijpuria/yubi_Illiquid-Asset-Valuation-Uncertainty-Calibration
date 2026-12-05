@@ -49,3 +49,58 @@ Each entry is a real failure from this session, in the order it happened.
 - **Still open:** illiquid coverage averages 0.893 across markets. Calibration uses two markets
   (seeds 5 and 6), and the guarantee averages over the calibration draw too; with two markets the
   market-level component of the calibration scores is not averaged out.
+
+## 4. Adaptive updating was fed the true spread, and the batch run broke under a shock
+
+- **What the code did:** the regime-shock benchmark ran adaptive conformal updating with the
+  *true* fair spread as its feedback signal, which no production system ever observes. The batch
+  pipeline (`make run SHOCK=1`) used only static intervals, so its own report showed about 0.45
+  coverage on a shocked market.
+- **What exposed it:** checking the build against the assignment PDF's stress requirement. Six
+  stress configurations on unseen seeds 101 to 103 held 0.86 to 0.91 coverage, except the shock
+  at 0.445. Feeding adaptive updating from the market's own recent prints instead lifted it only
+  to about 0.70: intervals cannot widen past the largest calibration score, and the shock's bias
+  is bigger than that.
+- **Root cause:** a bias problem was being treated as a variance problem. Stale quotes from before
+  the widening understate today's spread, and no interval width fixes a biased centre.
+- **Fix:** (a) `matrix.roll_forward`: a per-sector repeat-sales index, estimated from bonds that
+  traded more than once, moves every quote to the valuation date before anything else uses it;
+  (b) `engine.adapted_alphas`: adaptive updating now replays the input's last 10 days of prints
+  (each day valued only from earlier trades) and targets the miss rate those noisy prints show in
+  calm calibration markets. Neither step sees a true spread. Shocked seeds 7 to 9 now give 0.875
+  coverage (`make bench`); calm coverage is unchanged at 0.900.
+
+## 5. ACT/ACT accrued interest off by one day's worth in a short first coupon (QuantLib parity)
+
+- **What the code did:** for the short first coupon period, `build_cashflows` took the ICMA
+  reference period as one schedule step back from maturity. For a bond maturing 29 August, the
+  first coupon falls on 28 February, and stepping back from maturity gives 29 August as the
+  reference start. QuantLib steps back six months from the first coupon date and gets 28 August.
+  Accrued interest differed by 0.000186 per 100 face, far above the 1e-10 tolerance.
+- **What exposed it:** `test_accrued_and_cashflows_match_quantlib` failed once inside the Linux
+  test image and passed on the rerun: hypothesis draws new random cases each run and happened to
+  hit the case (issue 1 Nov 2012, maturity 29 Aug 2042, semiannual, ACT/ACT, settle the next day).
+  A brute-force sweep with settlement inside the first period found 14 mismatches in 20,000 bonds
+  on the old code and none after the fix. A sweep with settlement uniform over the bond's life
+  found none even on the old code, which is why hundreds of earlier runs missed it.
+- **Root cause:** two definitions of the notional period agree except after month-end clamping.
+- **Fix:** for the stub, `ref_start = add_months(period_end, -tenor)`. The counterexample is pinned
+  with `@example`, settlement now falls inside the first six months half the time, and hypothesis
+  runs derandomized (`tests/conftest.py`) so the frozen commit gives the same result on every run.
+
+## 6. Over-tight single-seed tests, and one estimator change made for the wrong reason
+
+- **What happened:** the first version of the index used log spreads. A calm-market test on seed 3
+  showed very old quotes lifted by 4% and I blamed bias: logs of noisy small spreads are biased
+  low (true in principle), and dividing by each bond's own median is a correlated denominator
+  (also true). I changed the estimator twice. The deviation on seed 3 stayed near 3%.
+- **What settled it:** a ten-seed check. The shift on quotes older than 200 days averaged +0.25%
+  with a standard deviation of 1.1%: estimation noise, not bias. Seed 3 was a 2.6-sigma draw. My
+  test threshold (2% on one seed) was the error.
+- **Similarly:** the known-jump test expected the index to recover a 0.30 jump within 0.02. The
+  smoothness penalty is a ridge prior and shrinks jumps (0.278 measured), so the expectation, not
+  the code, was wrong.
+- **What stayed:** the difference-based estimator, the sector-and-rating denominator and the
+  two-pass weighting are all sound and kept. The calm test now averages ten seeds; the jump test
+  allows the documented shrinkage. Lesson: check whether a failure is signal or noise before
+  changing code.

@@ -8,7 +8,7 @@ import argparse
 import time
 from pathlib import Path
 
-from valuation.engine import fit_engine, prepare, score, top_drivers
+from valuation.engine import adapted_alphas, fit_engine, prepare, score, top_drivers
 from valuation.generator import generate_market, read_market, write_market
 from valuation.report import write_report
 
@@ -22,15 +22,18 @@ def run(data: Path, out: Path, review_tol: float) -> None:
     print(f"trained on seeds {list(TRAIN_SEEDS)}, calibrated on {list(CAL_SEEDS)} in {t1 - t0:.1f}s")
 
     market = read_market(data)
+    alphas = adapted_alphas(engine, market)
+    print("adaptive alpha per bucket after replaying the last 10 days of prints: "
+          + "; ".join(f"{lvl}%: " + ", ".join(f"{b} {a:.3f}" for b, a in sorted(v.items())) for lvl, v in alphas.items()))
     prep = prepare(market)
-    valuations = score(engine, prep, review_tol)
+    valuations = score(engine, prep, review_tol, alphas)
     valuations["top_drivers"] = top_drivers(engine, prep.frame)
     t2 = time.perf_counter()
     print(f"valued {len(valuations)} bonds from {data} in {t2 - t1:.2f}s")
 
     out.mkdir(parents=True, exist_ok=True)
     valuations.to_csv(out / "valuations.csv", index=False, float_format="%.6f")
-    write_report(out / "report.html", valuations, engine, prep.frame, f"Valuation report: {data}")
+    write_report(out / "report.html", valuations, engine, prep.frame, alphas, f"Valuation report: {data}")
     print(f"wrote {out / 'valuations.csv'} and {out / 'report.html'} "
           f"({int(valuations['review_flag'].sum())} bonds flagged for review)")
 

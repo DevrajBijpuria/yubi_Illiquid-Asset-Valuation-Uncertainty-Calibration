@@ -9,8 +9,9 @@ import numpy as np
 import pandas as pd
 import psutil
 
-from valuation.conformal import adaptive_stream, bucket_margin, interval
-from valuation.engine import fit_engine, labelled_frame, prepare, score
+from valuation.conformal import bucket_margin, interval
+from valuation.engine import (ACI_GAMMA, REPLAY_DAYS, adapted_alphas, fit_engine, labelled_frame, prepare,
+                              score)
 from valuation.generator import generate_market
 from valuation.matrix import LIQUIDITY_BUCKETS
 from valuation.model import predict_quantiles
@@ -79,14 +80,24 @@ def main(out: Path) -> None:
     cov = coverage_table(engine, held, q)
     cov95 = coverage_table(engine, held, q, alpha=0.05)
 
-    shocked = labelled_frame([generate_market(s, shock=True) for s in TEST])
-    qs = predict_quantiles(engine.models, shocked)
-    ys = (shocked["true_spread_bp"] - shocked["matrix_spread"]).to_numpy()
-    bs = shocked["liquidity_bucket"].to_numpy()
-    lo, hi = interval(qs, bucket_margin(engine.calibrator, bs, 0.10))
-    static_cov, static_width = ((lo <= ys) & (ys <= hi)).mean(), (hi - lo).mean()
-    order = np.random.default_rng(0).permutation(len(ys))
-    aci_covered, aci_width = adaptive_stream(qs[order], bs[order], ys[order], engine.calibrator, 0.10)
+    # Regime shock: each shocked market gets its own adaptive alphas, learned from its own recent prints.
+    static_hit, aci_hit, static_w, aci_w, shock_alphas, t_drift = [], [], [], [], [], []
+    for seed in TEST:
+        market_s = generate_market(seed, shock=True)
+        t = time.perf_counter()
+        alphas = adapted_alphas(engine, market_s)
+        t_drift.append(time.perf_counter() - t)
+        shock_alphas.append(alphas["90"])
+        f = labelled_frame([market_s])
+        qs = predict_quantiles(engine.models, f)
+        ys = (f["true_spread_bp"] - f["matrix_spread"]).to_numpy()
+        bs = f["liquidity_bucket"].to_numpy()
+        for alpha, hits, widths in ((0.10, static_hit, static_w), (alphas["90"], aci_hit, aci_w)):
+            lo, hi = interval(qs, bucket_margin(engine.calibrator, bs, alpha))
+            hits.append((lo <= ys) & (ys <= hi))
+            widths.append(hi - lo)
+    static_cov, aci_cov = np.concatenate(static_hit).mean(), np.concatenate(aci_hit).mean()
+    static_width, aci_width = np.concatenate(static_w).mean(), np.concatenate(aci_w).mean()
 
     market = generate_market(TEST[0])
 
@@ -111,7 +122,7 @@ def main(out: Path) -> None:
         f"| 90% coverage: liquid / illiquid | — | {liquid.raw_cov90:.3f} / {illiquid.raw_cov90:.3f} | "
         f"{liquid.conf_cov90:.3f} / {illiquid.conf_cov90:.3f} |",
         f"| Mean 90% width (bp) | — | {total.raw_width90:.1f} | {total.conf_width90:.1f} |",
-        f"| Coverage after shock (ACI on/off) | — | — | {aci_covered.mean():.3f} / {static_cov:.3f} |",
+        f"| Coverage after shock (ACI on/off) | — | — | {aci_cov:.3f} / {static_cov:.3f} |",
         f"| Scoring latency p50/p99 (5k bonds) | {fmt(lat['matrix'])} | {fmt(lat['gbm'])} | "
         f"{fmt(lat['conformal'])} |",
     ])
@@ -120,11 +131,16 @@ def main(out: Path) -> None:
         "## 90% intervals by liquidity bucket (held-out seeds 7-9)\n\n" + markdown(cov),
         "## 95% intervals by liquidity bucket\n\n" + cov95[["bucket", "bonds", "conf_cov90", "conf_width90"]]
         .rename(columns={"conf_cov90": "conf_cov95", "conf_width90": "conf_width95"}).pipe(markdown),
-        f"## Regime shock (seeds 7-9, shock=True)\n\nStatic conformal: coverage {static_cov:.3f}, "
-        f"mean width {static_width:.1f} bp.\nAdaptive (gamma 0.02, random arrival order): coverage "
-        f"{aci_covered.mean():.3f}, mean width {aci_width.mean():.1f} bp.",
+        f"## Regime shock (seeds 7-9, shock=True)\n\nStale trades are rolled forward with the sector "
+        f"repeat-sales index in both rows. Static conformal: coverage {static_cov:.3f}, mean width "
+        f"{static_width:.1f} bp.\nAdaptive (gamma {ACI_GAMMA}, fed by each market's last {REPLAY_DAYS} days "
+        f"of prints, never by true spreads): coverage {aci_cov:.3f}, mean width {aci_width:.1f} bp.\n"
+        "Adapted 90% alpha per bucket, one market per line:\n"
+        + "\n".join("- " + ", ".join(f"{b} {a:.3f}" for b, a in sorted(al.items())) for al in shock_alphas)
+        + f"\n\nDrift check (replay of recent prints) time per market: {np.mean(t_drift):.1f}s.",
         f"## Latency\n\n{LATENCY_RUNS} timed runs per mode after one warm-up; each run prepares features "
-        "for 5,000 bonds from the raw trade tape and prices them.",
+        "for 5,000 bonds from the raw trade tape (including the roll-forward index) and prices them. "
+        "The once-per-batch drift check is timed separately above.",
         "## Environment\n\n" + env,
     ])
     print("\n" + detail)

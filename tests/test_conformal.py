@@ -8,9 +8,9 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from valuation.conformal import (adaptive_stream, bucket_margin, conformal_quantile, fit_calibrator,
+from valuation.conformal import (adaptive_alpha, bucket_margin, conformal_quantile, fit_calibrator,
                                  interval)
-from valuation.engine import ALPHAS, labelled_frame, prepare, score
+from valuation.engine import ALPHAS, adapted_alphas, labelled_frame, prepare, score
 from valuation.generator import VALUATION_DATE, generate_market
 from valuation.matrix import LIQUIDITY_BUCKETS
 from valuation.model import predict_quantiles
@@ -113,21 +113,47 @@ def test_defaulted_bond_priced_at_recovery(engine):
     assert out["review_flag"]
 
 
-def test_regime_shock_adaptive_updating_restores_coverage(engine):
-    alpha = 0.10
-    shocked = labelled_frame([generate_market(s, shock=True) for s in (7, 8, 9)])
-    q = predict_quantiles(engine.models, shocked)
-    y = (shocked["true_spread_bp"] - shocked["matrix_spread"]).to_numpy()
-    buckets = shocked["liquidity_bucket"].to_numpy()
-    order = np.random.default_rng(0).permutation(len(y))  # arrival order of the stream
+def coverage_with(engine, frame, alpha):
+    q = predict_quantiles(engine.models, frame)
+    y = (frame["true_spread_bp"] - frame["matrix_spread"]).to_numpy()
+    lo, hi = interval(q, bucket_margin(engine.calibrator, frame["liquidity_bucket"].to_numpy(), alpha))
+    return ((lo <= y) & (y <= hi)).mean()
 
-    lo, hi = interval(q, bucket_margin(engine.calibrator, buckets, alpha))
-    static = ((lo <= y) & (y <= hi)).mean()
-    covered, width = adaptive_stream(q[order], buckets[order], y[order], engine.calibrator, alpha)
-    assert static < 1 - alpha - 0.05  # the shock really breaks exchangeability
-    assert covered.mean() > static + 0.05
-    assert covered.mean() >= 1 - alpha - 0.03
-    assert np.isfinite(width).all()
+
+def test_regime_shock_coverage_without_true_spread_feedback(engine):
+    """Shock seeds: stale trades are rolled forward by the sector index inside prepare(), and the
+    adaptive alphas come only from each market's own recent prints. No guarantee holds under a
+    shock (exchangeability is broken), so this is a floor, five points below nominal; measured 0.88."""
+    hits = []
+    for seed in (7, 8, 9):
+        m = generate_market(seed, shock=True)
+        alphas = adapted_alphas(engine, m)
+        hits.append(coverage_with(engine, labelled_frame([m]), alphas["90"]))
+    assert np.mean(hits) >= 0.85
+
+
+def test_adaptive_alpha_stays_near_nominal_in_a_calm_market(engine):
+    alphas = adapted_alphas(engine, generate_market(8))
+    for name, nominal in ALPHAS.items():
+        for bucket, a in alphas[name].items():
+            assert abs(a - nominal) < 0.05, f"{name}% {bucket}: alpha drifted to {a:.3f} in a calm market"
+
+
+def test_adaptive_alpha_widens_when_prints_keep_missing():
+    cal = {"liquid": np.linspace(-5.0, 5.0, 201)}
+    q = np.tile([[-1.0, 0.0, 1.0]], (300, 1))
+    buckets = np.array(["liquid"] * 300)
+    far = np.full(300, 50.0)  # every print lands far outside: alpha must fall
+    near = np.zeros(300)      # every print lands inside: alpha must rise
+    assert adaptive_alpha(q, buckets, far, cal, 0.10, {"liquid": 0.10}, 0.005)["liquid"] < 0.10
+    assert adaptive_alpha(q, buckets, near, cal, 0.10, {"liquid": 0.10}, 0.005)["liquid"] > 0.10
+
+
+def test_scored_intervals_stay_nested_with_adapted_alphas(engine):
+    m = generate_market(9, n_bonds=800, shock=True)
+    alphas = {"90": {"liquid": 0.02, "medium": 0.2, "illiquid": -0.1}, "95": {"liquid": 0.3, "medium": 0.01,
+                                                                           "illiquid": 0.5}}
+    assert_output_invariants(score(engine, prepare(m), alphas=alphas))
 
 
 def test_calibrator_rejects_unseen_bucket():
