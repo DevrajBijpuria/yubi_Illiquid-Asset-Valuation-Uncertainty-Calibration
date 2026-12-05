@@ -50,10 +50,10 @@ Batch CLI (`make run`) writes `valuations.csv` and `report.html`: per-bond table
 | Metric | Matrix only | + GBM | + Conformal |
 |---|---|---|---|
 | Spread MAE (bp) | 28.9 | 11.5 | — |
-| 90% coverage: liquid / illiquid | — | 0.871 / 0.857 | 0.909 / 0.890 |
+| 90% coverage: liquid / illiquid | — | 0.871 / 0.857 | 0.908 / 0.890 |
 | Mean 90% width (bp) | — | 43.9 | 47.8 |
 | Coverage after shock (ACI on/off) | — | — | 0.899 / 0.452 |
-| Scoring latency p50/p99 (5k bonds) | 107 / 120 ms | 159 / 190 ms | 186 / 212 ms |
+| Scoring latency p50/p99 (5k bonds) | 106 / 133 ms | 157 / 206 ms | 189 / 229 ms |
 
 **Environment:** Docker `python:3.11-slim`, Ryzen 7 5800HS, 16 threads, 7.8 GiB RAM; 5,000 bonds, 250 days, seeds 0–9 (train 0–4, calibrate 5–6, test 7–9). All numbers produced by `make bench`.
 

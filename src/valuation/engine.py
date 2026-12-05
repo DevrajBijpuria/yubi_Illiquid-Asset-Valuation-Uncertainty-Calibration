@@ -38,7 +38,8 @@ def prepare(market: Market) -> Prepared:
         "rating": terms["rating"],
         "defaulted": defaulted,
         "recovery": terms["recovery"].to_numpy(float),
-        "liquidity_bucket": liquidity_bucket(days),
+        # A bond with no traded comparable is valued off the rating curve: always the widest bucket.
+        "liquidity_bucket": np.where(n_comps == 0, "illiquid", liquidity_bucket(days)),
         # model features
         "rating_code": pd.Categorical(terms["rating"], categories=RATINGS).codes.astype(int),  # AAA=0 .. B=5
         "sector_code": pd.Categorical(terms["sector"], categories=SECTORS).codes.astype(int),

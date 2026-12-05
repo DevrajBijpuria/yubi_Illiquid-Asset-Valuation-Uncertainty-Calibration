@@ -3,6 +3,7 @@ import math
 from fractions import Fraction
 
 import numpy as np
+import pandas as pd
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -10,7 +11,7 @@ from hypothesis import strategies as st
 from valuation.conformal import (adaptive_stream, bucket_margin, conformal_quantile, fit_calibrator,
                                  interval)
 from valuation.engine import ALPHAS, labelled_frame, prepare, score
-from valuation.generator import generate_market
+from valuation.generator import VALUATION_DATE, generate_market
 from valuation.matrix import LIQUIDITY_BUCKETS
 from valuation.model import predict_quantiles
 
@@ -62,10 +63,8 @@ def test_gbm_beats_matrix_on_unseen_seeds(engine, held_out):
     assert np.abs(y - q[:, 1]).mean() < 0.8 * np.abs(y).mean()
 
 
-def test_scored_output_invariants(engine):
-    out = score(engine, prepare(generate_market(8)))
-    numeric = out.select_dtypes("number")
-    assert np.isfinite(numeric.to_numpy()).all()
+def assert_output_invariants(out):
+    assert np.isfinite(out.select_dtypes("number").to_numpy()).all()
     for name in ALPHAS:
         assert (out[f"spread_lo{name}"] <= out["spread_bp"]).all()
         assert (out["spread_bp"] <= out[f"spread_hi{name}"]).all()
@@ -74,6 +73,34 @@ def test_scored_output_invariants(engine):
     assert (out["spread_lo95"] <= out["spread_lo90"]).all() and (out["spread_hi90"] <= out["spread_hi95"]).all()
     assert (out["price_lo95"] <= out["price_lo90"]).all() and (out["price_hi90"] <= out["price_hi95"]).all()
     assert out["data_sufficiency"].between(0, 10).all()
+
+
+def test_scored_output_invariants(engine):
+    assert_output_invariants(score(engine, prepare(generate_market(8))))
+
+
+@settings(max_examples=15, deadline=None)
+@given(st.integers(min_value=10, max_value=100_000))
+def test_regime_shock_seeds_keep_invariants(engine, seed):
+    """Any shocked market, not just the ones we looked at, yields finite, ordered, nested output."""
+    assert_output_invariants(score(engine, prepare(generate_market(seed, n_bonds=400, shock=True))))
+
+
+def test_zero_comparables_bond_is_priced_in_widest_bucket(engine):
+    m = generate_market(9, n_bonds=1000)
+    f = prepare(m).frame
+    bond = f.loc[f["comp_count"] >= 3, "bond_id"].iloc[0]
+    peers = f.loc[(f["sector"] == f.loc[f.bond_id == bond, "sector"].iloc[0])
+                  & (f["rating"] == f.loc[f.bond_id == bond, "rating"].iloc[0]), "bond_id"]
+    # Silence every peer in its sector and rating, and give the bond itself a trade today.
+    m.trades = m.trades[~m.trades["bond_id"].isin(peers) | (m.trades["bond_id"] == bond)]
+    m.trades = pd.concat([m.trades, pd.DataFrame({"bond_id": [bond], "trade_date": [VALUATION_DATE],
+                                                  "size_mm": [5.0], "spread_bp": [150.0]})], ignore_index=True)
+    out = score(engine, prepare(m)).set_index("bond_id").loc[bond]
+    assert out["comp_count"] == 0 and out["days_since_trade"] == 0
+    assert out["liquidity_bucket"] == "illiquid"  # fresh trade, but no comparables: widest bucket
+    assert np.isfinite(out[["spread_bp", "price_lo95", "price_hi95"]].astype(float)).all()
+    assert out["spread_lo95"] < out["spread_bp"] < out["spread_hi95"]
 
 
 def test_defaulted_bond_priced_at_recovery(engine):
